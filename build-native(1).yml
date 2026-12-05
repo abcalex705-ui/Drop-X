@@ -1,0 +1,148 @@
+name: Build Native Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GODOT_VERSION: "4.3"
+      ANDROID_SDK: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install required Android SDK components
+        run: |
+          sudo chown -R "$USER" "$ANDROID_SDK" || true
+          SDKM="$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --sdk_root="$ANDROID_SDK" --licenses > /dev/null || true
+          "$SDKM" --sdk_root="$ANDROID_SDK" \
+            "platform-tools" \
+            "build-tools;34.0.0" \
+            "platforms;android-34" \
+            "cmdline-tools;latest" \
+            "cmake;3.10.2.4988404" \
+            "ndk;23.2.8568313" > /dev/null
+
+      - name: Download Godot 4.3 stable (Linux)
+        run: |
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" -O godot.zip
+          unzip -q godot.zip
+          mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" godot
+          chmod +x godot
+
+      - name: Install export templates
+        run: |
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz" -O templates.tpz
+          mkdir -p tpl_tmp
+          unzip -q templates.tpz -d tpl_tmp
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mv tpl_tmp/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/"
+          ls "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/" | head -n 30
+
+      - name: Generate app icon (only if icon.png is missing)
+        run: |
+          python3 - <<'PY'
+          import os, math, zlib, struct
+          if os.path.exists("icon.png"):
+              raise SystemExit(0)
+          N = 512
+          cx = cy = N / 2.0
+          R = 190.0
+          L = (-0.45, -0.55, 0.70)
+          ln = math.sqrt(sum(c * c for c in L))
+          L = tuple(c / ln for c in L)
+          base = (234, 179, 8)
+          bright = (254, 240, 138)
+          raw = bytearray()
+          for y in range(N):
+              raw.append(0)
+              for x in range(N):
+                  dx = x + 0.5 - cx
+                  dy = y + 0.5 - cy
+                  d = math.hypot(dx, dy)
+                  v = max(0.0, 1.0 - d / 360.0)
+                  col = [5 + 20 * v, 5 + 20 * v, 9 + 28 * v]
+                  if d > R:
+                      g = math.exp(-(d - R) / 24.0) * 0.40
+                      col = [col[i] * (1 - g) + base[i] * g for i in range(3)]
+                  cov = max(0.0, min(1.0, R + 0.5 - d))
+                  if cov > 0.0:
+                      nx, ny = dx / R, dy / R
+                      nz = math.sqrt(max(0.0, 1.0 - nx * nx - ny * ny))
+                      diff = max(0.0, nx * L[0] + ny * L[1] + nz * L[2])
+                      h = max(0.0, 1.0 - math.hypot(nx + 0.38, ny + 0.40) / 0.55)
+                      shade = 0.22 + 0.95 * diff
+                      c = [base[i] * shade + (bright[i] - base[i]) * diff * diff * 0.6 for i in range(3)]
+                      rim = max(0.0, 1.0 - abs(d - (R - 3)) / 3.0) * 0.35
+                      c = [c[i] * (1 - rim) + 255 * rim for i in range(3)]
+                      c = [c[i] * (1 - h * 0.9) + 255 * h * 0.9 for i in range(3)]
+                      col = [col[i] * (1 - cov) + c[i] * cov for i in range(3)]
+                  raw.extend(int(max(0, min(255, c))) for c in col)
+          def chunk(t, data):
+              body = t + data
+              return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n"
+          png += chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 2, 0, 0, 0))
+          png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+          png += chunk(b"IEND", b"")
+          open("icon.png", "wb").write(png)
+          print("icon.png generated")
+          PY
+
+      - name: Generate fresh debug.keystore
+        run: |
+          rm -f "$GITHUB_WORKSPACE/debug.keystore"
+          keytool -genkeypair -v \
+            -keystore "$GITHUB_WORKSPACE/debug.keystore" \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Inject Android paths (export_presets.cfg + editor settings)
+        run: |
+          KS="$GITHUB_WORKSPACE/debug.keystore"
+          sed -i "s|__DEBUG_KEYSTORE__|$KS|g" export_presets.cfg
+          sed -i "s|__ANDROID_SDK__|$ANDROID_SDK|g" export_presets.cfg
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.3.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_SDK"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$KS"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          sed -i 's/^          //' "$HOME/.config/godot/editor_settings-4.3.tres"
+          cat "$HOME/.config/godot/editor_settings-4.3.tres"
+          grep -n "keystore\|android_sdk" export_presets.cfg
+
+      - name: Import project
+        run: ./godot --headless --import --quit || true
+
+      - name: Export debug APK
+        run: |
+          mkdir -p build
+          ./godot --headless --export-debug "Android" build/ElixirDrop.apk
+          ls -lh build/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ElixirDrop-apk
+          path: build/ElixirDrop.apk
+          if-no-files-found: error
